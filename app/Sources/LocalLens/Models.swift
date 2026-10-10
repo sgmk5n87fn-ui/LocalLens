@@ -109,6 +109,7 @@ struct IndexStatus: Decodable {
     let modelState: String
     let modelError: String?
     let model: String
+    let modelVariant: String?
     let indexPath: String
     let indexRevision: Int
     let segmentCount: Int

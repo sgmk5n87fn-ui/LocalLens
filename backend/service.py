@@ -40,6 +40,7 @@ def main():
             elif method == 'load_model':
                 engine.backend.load()
                 result = {'ok': True}
+            elif method == 'set_model': result = engine.configure_model(params['variant'])
             elif method == 'preview_operation': result = engine.operations.preview(params['file_ids'], params['destination'], params['kind'])
             elif method == 'execute_operation': result = engine.operations.execute(params['id'])
             elif method == 'undo_operation': result = engine.operations.undo(params['id'])

@@ -101,6 +101,40 @@ class IndexTests(unittest.TestCase):
         self.scan(); self.assertEqual(self.provider.calls, count + 2)  # One query + one new document.
         self.assertEqual(len(self.engine.search('memo', mode='semantic')['items']), 1)
 
+    def test_precision_switch_preserves_vectors_ids_and_reuses_on_return(self):
+        (self.root / 'one.txt').write_text('memo'); self.scan()
+        original_id = self.files()[0]['id']
+        first = self.provider; first.variant = '4bit'
+        second = CountingBackend(); second.variant = 'bf16'; second.signature = 'test-bf16-v1'
+        providers = {'4bit': first, 'bf16': second}
+        with patch('engine.GemmaMLX', side_effect=lambda variant: providers[variant]), patch('engine.model_cache_path', return_value=self.base):
+            self.engine.close(); self.engine = Engine(self.base / 'index', start=False)
+            self.engine.configure_model('bf16')
+            self.assertEqual(self.engine.backend.signature, first.signature)  # Changes only after restart.
+            self.engine.close(); self.engine = Engine(self.base / 'index', start=False)
+            self.assertEqual(self.files()[0]['status'], 'pending')
+            self.assertEqual(self.engine.search('memo', mode='semantic')['items'], [])
+            self.assertEqual(len(self.engine.search('one.txt', mode='filename')['items']), 1)
+            self.scan(); self.assertEqual(self.files()[0]['id'], original_id)
+            self.assertEqual(self.engine.db.one('SELECT COUNT(DISTINCT model) n FROM segments')['n'], 2)
+            self.assertEqual(len(self.engine.search('memo', mode='semantic')['items']), 1)
+            self.engine.configure_model('4bit')
+            self.engine.close(); self.engine = Engine(self.base / 'index', start=False)
+            count = first.calls
+            self.scan(); self.assertEqual(first.calls, count)
+            self.assertEqual(self.files()[0]['status'], 'ready')
+            self.assertEqual(self.files()[0]['id'], original_id)
+
+    def test_precision_switch_rejects_busy_invalid_and_uninstalled(self):
+        with self.assertRaises(ValueError): self.engine.configure_model('unknown')
+        with self.assertRaisesRegex(ValueError, 'インデックス処理'): self.engine.configure_model('bf16')
+        self.scan()
+        with patch('engine.model_cache_path', side_effect=FileNotFoundError()):
+            with self.assertRaisesRegex(ValueError, '未導入'): self.engine.configure_model('bf16')
+        self.assertIsNone(self.engine.db.one("SELECT value FROM settings WHERE key='model_variant'"))
+        self.engine.db.execute("INSERT INTO operations(id,kind,state,plan,created) VALUES('busy','move','running','[]',0)")
+        with self.assertRaisesRegex(ValueError, 'ファイル操作'): self.engine.configure_model('bf16')
+
     def test_skip_metadata_and_filters_and_collections(self):
         (self.root / 'image.png').write_bytes(b'not an image')
         (self.root / 'record.xyz').write_bytes(b'unknown')

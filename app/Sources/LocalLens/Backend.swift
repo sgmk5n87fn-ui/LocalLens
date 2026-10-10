@@ -168,6 +168,7 @@ final class AppStore: ObservableObject {
     @Published var operationPreview: OperationPreview?
     @Published var preparingOperation = false
     @Published var operating = false
+    @Published var modelChanging = false
     let backend = Backend()
     let decoder: JSONDecoder = { let x = JSONDecoder(); x.keyDecodingStrategy = .convertFromSnakeCase; return x }()
     private var timer: Timer?
@@ -207,7 +208,7 @@ final class AppStore: ObservableObject {
                 lastSearchRefresh = Date()
                 await search()
             }
-        } catch { self.error = error.localizedDescription }
+        } catch { if !modelChanging { self.error = error.localizedDescription } }
     }
 
     func search() async {
@@ -247,6 +248,20 @@ final class AppStore: ObservableObject {
     func action(_ method: String, _ params: [String: Any] = [:]) async {
         do { _ = try await backend.request(method, params); await refresh() }
         catch { self.error = error.localizedDescription }
+    }
+
+    func changeModel(_ variant: String) async {
+        guard !modelChanging, variant != status?.modelVariant else { return }
+        modelChanging = true
+        defer { modelChanging = false }
+        do {
+            _ = try await backend.request("set_model", ["variant": variant])
+            searchGeneration = UUID(); searching = false
+            try backend.restart()
+            error = nil
+            await refresh()
+            await search()
+        } catch { self.error = error.localizedDescription }
     }
 
     func addFolder() {

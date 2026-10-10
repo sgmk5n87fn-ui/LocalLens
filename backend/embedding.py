@@ -10,6 +10,22 @@ MODEL_ID = "mlx-community/embeddinggemma-2-4bit"
 REVISION = "8ab839e127cb8cb305edd71fb7a02c82f2d49ab3"
 IMPLEMENTATION = "952d4f6bc65bd5095e74abe71c78038764ee08aa"
 SIGNATURE = f"{MODEL_ID}@{REVISION}:mlx-{IMPLEMENTATION}:d768:vision280:segments-v1"
+MODEL_SPECS = {
+    "4bit": (MODEL_ID, REVISION),
+    "bf16": ("mlx-community/embeddinggemma-2-bf16", "1a4ffddb7905d3f63486748deabe091a01fb6201"),
+}
+
+
+def model_cache_path(variant):
+    """Validate an installed checkpoint without any network requests."""
+    if variant not in MODEL_SPECS:
+        raise ValueError("対応していないモデルです")
+    from huggingface_hub import snapshot_download
+    model_id, revision = MODEL_SPECS[variant]
+    path = Path(snapshot_download(model_id, revision=revision, local_files_only=True))
+    if not all((path / name).is_file() for name in ["model.safetensors", "config.json", "tokenizer.json", "processor_config.json"]):
+        raise FileNotFoundError("モデルの取得が未完了です。Setup.commandを実行してください")
+    return path
 
 
 class EmbeddingBackend(Protocol):
@@ -23,7 +39,12 @@ class EmbeddingBackend(Protocol):
 class GemmaMLX:
     signature = SIGNATURE
 
-    def __init__(self):
+    def __init__(self, variant="4bit"):
+        if variant not in MODEL_SPECS:
+            raise ValueError("対応していないモデルです")
+        self.variant = variant
+        self.model_id, self.revision = MODEL_SPECS[variant]
+        self.signature = f"{self.model_id}@{self.revision}:mlx-{IMPLEMENTATION}:d768:vision280:segments-v1"
         self.lock = threading.RLock()
         self.model = None
         self.processor = None
@@ -41,11 +62,10 @@ class GemmaMLX:
             os.environ["TOKENIZERS_PARALLELISM"] = "false"
             try:
                 import mlx.core as mx
-                from huggingface_hub import snapshot_download
                 from mlx_vlm.embedding_loader import load_embedding_model
                 from mlx_vlm.models.embedding_gemma2.processing_embedding_gemma2 import EmbeddingGemma2Processor
                 from mlx_vlm.utils import load_config
-                path = Path(snapshot_download(MODEL_ID, revision=REVISION, local_files_only=True))
+                path = model_cache_path(self.variant)
                 config = load_config(path)
                 # Image/video MVP does not allocate the 300M audio tower.
                 if not self.audio_enabled:
@@ -57,7 +77,7 @@ class GemmaMLX:
                 # Use the pinned, local NumPy processor without remote code.
                 processor = EmbeddingGemma2Processor.from_pretrained(path, local_files_only=True, trust_remote_code=False)
                 self.model, self.processor = model, processor
-                self.state = "利用可能（ローカル）"
+                self.state = f"利用可能（{self.variant.upper()}・ローカル）"
                 self.error = None
             except Exception as exc:
                 self.state = "読込失敗"

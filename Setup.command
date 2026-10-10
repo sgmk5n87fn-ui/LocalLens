@@ -13,9 +13,10 @@ uv pip install --python .venv/bin/python -r requirements.lock.txt
 .venv/bin/python - <<'PY'
 import sys
 sys.path.insert(0,'backend')
-from embedding import MODEL_ID,REVISION
+from embedding import MODEL_SPECS
 from huggingface_hub import snapshot_download
-print(snapshot_download(MODEL_ID,revision=REVISION))
+for model_id,revision in MODEL_SPECS.values():
+    print(snapshot_download(model_id,revision=revision))
 PY
 zsh scripts/build_app.sh
 open dist/LocalLens.app

@@ -296,11 +296,18 @@ struct SettingsView: View {
                 GroupBox {
                     VStack(alignment: .leading, spacing: 14) {
                         Label("EmbeddingGemma 2", systemImage: "cpu").font(.title3.bold())
-                        Text("MLX · 4bit · 768次元 · テキスト / 画像 / 動画 / 音声").foregroundStyle(.secondary)
+                        Picker("モデル精度", selection: Binding(get: { store.status?.modelVariant ?? "4bit" }, set: { variant in Task { await store.changeModel(variant) } })) {
+                            Text("BF16（量子化なし）").tag("bf16")
+                            Text("4bit（省メモリ）").tag("4bit")
+                        }.pickerStyle(.segmented)
+                            .disabled(store.status == nil || store.modelChanging || store.operating || !store.activeJobs.isEmpty)
+                        Text("MLX · \((store.status?.modelVariant ?? "4bit").uppercased()) · 768次元 · テキスト / 画像 / 動画 / 音声").foregroundStyle(.secondary)
+                        if store.modelChanging { ProgressView("モデルを切替中…") }
                         Text(store.status?.modelState ?? "接続待機中").font(.callout)
                         if let error = store.status?.modelError { Text(error).foregroundStyle(.orange).textSelection(.enabled) }
-                        Button("モデルを読み込む") { Task { await store.action("load_model") } }
-                        Text("モデルのリビジョンと前処理を固定しています。量子化による精度差は実データで評価してください。").font(.caption).foregroundStyle(.secondary)
+                        Button("モデルを読み込む") { Task { await store.action("load_model") } }.disabled(store.modelChanging)
+                        Text("切替後は登録フォルダを自動再処理します。元ファイルと以前のEmbeddingは保持し、異なる精度のベクトルを混ぜません。未導入のモデルはSetup.commandで取得してください。").font(.caption).foregroundStyle(.secondary)
+                        if !store.activeJobs.isEmpty { Text("処理の完了またはキャンセル後にモデルを切り替えられます。").font(.caption).foregroundStyle(.secondary) }
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(14)
                 }
                 GroupBox {

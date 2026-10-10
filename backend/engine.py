@@ -18,7 +18,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from database import Database
-from embedding import GemmaMLX
+from embedding import GemmaMLX, MODEL_SPECS, model_cache_path
 
 IMAGES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
 TEXTS = {".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".yaml", ".yml", ".py", ".swift", ".html", ".css", ".js", ".log"}
@@ -62,7 +62,8 @@ class Interrupted(Exception):
 class Engine:
     def __init__(self, directory, backend=None, start=True, poll_seconds=90):
         self.db = Database(directory)
-        self.backend = backend or GemmaMLX()
+        selected = self.db.one("SELECT value FROM settings WHERE key='model_variant'")
+        self.backend = backend or GemmaMLX(selected['value'] if selected else '4bit')
         self.thumbnails = self.db.directory / "thumbnails"
         self.thumbnails.mkdir(exist_ok=True)
         self.stop = threading.Event()
@@ -83,11 +84,44 @@ class Engine:
         from operations import FileOperations
         self.operations = FileOperations(self)
         self.worker = self.monitor = None
+        if backend is None:
+            self._prepare_model_index()
         if start:
             self.worker = threading.Thread(target=self._work, daemon=True, name="index-worker")
             self.monitor = threading.Thread(target=self._monitor, daemon=True, name="index-monitor")
             self.worker.start()
             self.monitor.start()
+
+    def _prepare_model_index(self):
+        """Retain prior vectors and file IDs, while exposing only the active model."""
+        previous = self.db.one("SELECT value FROM settings WHERE key='active_model'")
+        with self.db.transaction() as db:
+            changed = db.execute("UPDATE files SET status='pending',error=NULL WHERE status='ready' AND NOT EXISTS(SELECT 1 FROM segments s WHERE s.content_hash=files.content_hash AND s.model=?)", (self.backend.signature,)).rowcount
+            changed += db.execute("UPDATE files SET status='ready',error=NULL WHERE status='pending' AND EXISTS(SELECT 1 FROM segments s WHERE s.content_hash=files.content_hash AND s.model=?)", (self.backend.signature,)).rowcount
+            db.execute("INSERT INTO settings(key,value) VALUES('active_model',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (self.backend.signature,))
+        if changed:
+            self.bump_revision()
+        if previous and previous['value'] != self.backend.signature:
+            for root in self.roots():
+                self.enqueue(root['id'])
+        else:
+            for root in self.db.rows("SELECT DISTINCT root_id id FROM files WHERE status='pending'"):
+                self.enqueue(root['id'])
+
+    def configure_model(self, variant):
+        if variant not in MODEL_SPECS:
+            raise ValueError("対応していないモデルです")
+        with self.control_lock:
+            if self.active or self.db.one("SELECT id FROM jobs WHERE state IN ('queued','running','paused')"):
+                raise ValueError("インデックス処理の完了またはキャンセル後にモデルを切り替えてください")
+            if self.db.one("SELECT id FROM operations WHERE state IN ('running','undoing')"):
+                raise ValueError("ファイル操作の完了後にモデルを切り替えてください")
+            try:
+                model_cache_path(variant)
+            except Exception as exc:
+                raise ValueError("モデルが未導入です。Setup.commandで取得してから切り替えてください") from exc
+            self.db.execute("INSERT INTO settings(key,value) VALUES('model_variant',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (variant,))
+        return {"restart_required": True}
 
     def roots(self):
         return self.db.rows("""SELECT r.*, COUNT(f.id) AS file_count,
@@ -681,6 +715,7 @@ class Engine:
         return {"roots": self.roots(), "jobs": self.db.rows("SELECT * FROM jobs ORDER BY started DESC LIMIT 20"),
                 "collections": self.collections(), "counts": counts, "model_state": getattr(self.backend, 'state', '利用可能'),
                 "model_error": getattr(self.backend, 'error', None), "model": self.backend.signature,
+                "model_variant": getattr(self.backend, 'variant', 'custom'),
                 "index_path": str(self.db.directory), "index_revision": int((self.db.one("SELECT value FROM settings WHERE key='revision'") or {'value':0})['value']),
                 "segment_count": self.db.one("SELECT COUNT(*) n FROM segments s WHERE s.model=? AND EXISTS(SELECT 1 FROM files f WHERE f.content_hash=s.content_hash AND f.status IN ('ready','detached'))", (self.backend.signature,))['n'],
                 "operations": self.db.rows("SELECT id,kind,state,created,error FROM operations WHERE state!='preview' ORDER BY created DESC LIMIT 20"),

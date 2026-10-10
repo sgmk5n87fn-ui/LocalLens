@@ -32,7 +32,14 @@ segment は content_hash / ordinal / modality / text / page / start_seconds / en
 - [Googleマルチモーダルガイド](https://ai.google.dev/gemma/docs/embeddinggemma/multimodal-embeddinggemma-with-sentence-transformers): 画像入力、フレーム列、選択的エンコーダ読込。
 - [MLX-VLM実装](https://github.com/Blaizzy/mlx-vlm/blob/main/mlx_vlm/models/embedding_gemma2/README.md): ローカル画像・動画前処理、PyTorch不要の実装。
 - [MLX変換](https://huggingface.co/mlx-community/embeddinggemma-2-4bit): ピン留めリビジョンと4bitの数値誤差。配布版mlx-vlm 0.7.6はモデル未対応だったため、対応するGitリビジョンを固定する。実機確認後に採用を確定する。
+- [MLX BF16変換](https://huggingface.co/mlx-community/embeddinggemma-2-bf16): 量子化なしのBF16重み。ローカルのM2 / 8 GBでテキスト・画像・動画・音声の推論を確認して切替先として採用。
 
 モデル/依存関係の取得時のみ外部通信する。通常起動はオフラインモードとし、ファイル内容を送信するAPIは実装しない。現段階の.appはこのMacのPython環境を参照する開発用配布。一般配布用のランタイム同梱・署名・公証は後続工程。
 
 音声エンコーダは必要になった時点で追加ロードし、ffmpegで15秒/16kHz/モノラルへデコードする。動画は12秒区間の4枚をMLXの動画入力へ渡す。抽出済みフレームにはモデル内の時刻トークンを付けず、実ファイルの時間区間をDBで管理する。音声・動画は10分の上限を設け、上限超過をエラーとして明示する。
+
+## BF16 / 4bit の切替
+
+BF16は`mlx-community/embeddinggemma-2-bf16@1a4ffddb7905d3f63486748deabe091a01fb6201`を固定。既存のMLX-VLM実装とローカルの専用Processorを共用し、FP16へのキャストは行わない。モデルの精度とリビジョンを署名に含め、クエリ、部分ベクトル、内容キャッシュをモデルごとに分離する。
+
+設定画面から精度を選ぶと、導入済みチェック後に`settings.model_variant`を保存してワーカーを再起動する。索引やファイル操作の実行中は切替を拒否する。再起動時に現在のモデルのベクトルがないファイルをpendingへ戻し、登録ルートを再処理する。ファイルID、内容ハッシュ、以前のベクトル、コレクションは保持する。以前のモデルへ戻すと、内容が変わっていないファイルは保存済みベクトルを再利用する。通常起動・切替でモデルを自動ダウンロードしない。
