@@ -1,0 +1,7 @@
+mlx==0.32.3
+mlx-vlm @ git+https://github.com/Blaizzy/mlx-vlm.git@952d4f6bc65bd5095e74abe71c78038764ee08aa
+transformers==5.19.0
+numpy==2.5.3
+Pillow==12.3.0
+pypdf==6.20.0
+watchdog==6.0.0

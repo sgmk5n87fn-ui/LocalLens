@@ -1,0 +1,17 @@
+.venv/
+.build/
+app/.build/
+app/.swiftpm/
+dist/
+__pycache__/
+*.pyc
+.DS_Store
+.test-data/
+*.sqlite*
+
+# Local validation evidence contains source filenames, paths, or image excerpts.
+docs/*.json
+docs/*.log
+docs/*.jpg
+docs/*.jpeg
+docs/*.png
