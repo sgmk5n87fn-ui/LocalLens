@@ -14,13 +14,13 @@ struct VaultGateView: View {
             SecureField("パスワード", text: $password).textFieldStyle(.roundedBorder).focused($focused).onSubmit { submit() }
             if !store.vaultExists {
                 SecureField("パスワードを再入力", text: $confirmation).textFieldStyle(.roundedBorder).onSubmit { submit() }
-                Text("12文字以上。パスワードを忘れると、この索引とコレクションは解除できません。")
+                Text("4文字以上（数字だけの4桁も可）。パスワードを忘れると、この索引とコレクションは解除できません。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let error = store.vaultError { Text(error).font(.callout).foregroundStyle(.orange) }
             if store.sessionChanging { ProgressView("処理中…") }
             Button(store.vaultExists ? "解除" : "作成して解除") { submit() }
-                .buttonStyle(.borderedProminent).disabled(store.sessionChanging || password.isEmpty || (!store.vaultExists && (password.count < 12 || password != confirmation)))
+                .buttonStyle(.borderedProminent).disabled(store.sessionChanging || password.isEmpty || (!store.vaultExists && (password.count < 4 || password != confirmation)))
             Text("サムネイルを含むアプリ内の保存情報を暗号化します。元ファイルは変更しません。")
                 .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
         }.frame(maxWidth: 390).padding(40).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -28,7 +28,7 @@ struct VaultGateView: View {
             .onDisappear { password = ""; confirmation = "" }
     }
     private func submit() {
-        guard !store.sessionChanging, !password.isEmpty, store.vaultExists || (password.count >= 12 && password == confirmation) else { return }
+        guard !store.sessionChanging, !password.isEmpty, store.vaultExists || (password.count >= 4 && password == confirmation) else { return }
         let value = password; let create = !store.vaultExists
         password = ""; confirmation = ""
         Task { _ = await store.unlockVault(password: value, create: create) }
@@ -43,7 +43,7 @@ struct VaultPasswordChangeView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             Label("パスワードを変更", systemImage: "key").font(.title2.bold())
-            SecureField("新しいパスワード（12文字以上）", text: $password)
+            SecureField("新しいパスワード（4文字以上）", text: $password)
             SecureField("新しいパスワードを再入力", text: $confirmation)
             Text("変更後はロックされます。新しいパスワードで解除してください。")
                 .font(.callout).foregroundStyle(.secondary)
@@ -54,7 +54,7 @@ struct VaultPasswordChangeView: View {
                 Button("変更") {
                     let value = password; password = ""; confirmation = ""; busy = true
                     Task { _ = await store.changeVaultPassword(value); busy = false }
-                }.buttonStyle(.borderedProminent).disabled(busy || password.count < 12 || password != confirmation)
+                }.buttonStyle(.borderedProminent).disabled(busy || password.count < 4 || password != confirmation)
             }
         }.textFieldStyle(.roundedBorder).padding(28).frame(width: 440)
     }

@@ -48,10 +48,17 @@ class VaultTests(unittest.TestCase):
         self.assertEqual(Vault(self.base / 'app').unlock(PASSWORD + '-changed'), key)
         self.assertEqual(self.vault.metadata.stat().st_mode & 0o777, 0o600)
 
-    def test_weak_password_does_not_create_a_vault(self):
-        with self.assertRaises(ValueError): self.vault.create('short')
+    def test_password_length_boundary_and_four_digit_rotation(self):
+        with self.assertRaises(ValueError): self.vault.create('123')
         self.assertFalse(self.vault.exists)
         self.assertFalse(self.vault.directory.exists())
+        key = self.vault.create('1234')
+        self.assertEqual(Vault(self.base / 'app').unlock('1234'), key)
+        with self.assertRaises(ValueError): self.vault.change_password('456')
+        self.assertEqual(Vault(self.base / 'app').unlock('1234'), key)
+        self.vault.change_password('5678')
+        self.assertEqual(Vault(self.base / 'app').unlock('5678'), key)
+        with self.assertRaises(ValueError): Vault(self.base / 'app').unlock('1234')
 
     def test_cipher_database_wal_and_thumbnails_do_not_expose_plaintext(self):
         key = self.vault.create(PASSWORD)

@@ -27,8 +27,8 @@ class Vault:
         return Scrypt(salt=salt, length=32, n=32768, r=8, p=1).derive(password.encode('utf-8'))
 
     def _wrapped(self, password, key):
-        if len(password) < 12:
-            raise ValueError('パスワードは12文字以上にしてください')
+        if len(password) < 4:
+            raise ValueError('パスワードは4文字以上にしてください')
         salt, nonce = os.urandom(16), os.urandom(12)
         wrapped = AESGCM(self._derive(password, salt)).encrypt(nonce, key, AAD)
         return {'version': 1, 'kdf': 'scrypt-n32768-r8-p1',
