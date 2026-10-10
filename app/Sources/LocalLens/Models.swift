@@ -117,6 +117,9 @@ struct IndexStatus: Decodable {
     let operations: [FileOperation]
 }
 
+struct VaultInfo: Decodable { let exists: Bool; let unlocked: Bool }
+struct ThumbnailResponse: Decodable { let data: String }
+
 struct FileOperation: Decodable, Identifiable {
     let id: String
     let kind: String

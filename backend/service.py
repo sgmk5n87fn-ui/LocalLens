@@ -12,22 +12,49 @@ from pathlib import Path
 protocol = sys.stdout
 sys.stdout = sys.stderr
 from engine import Engine
+from vault import Vault
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--data', default=str(Path.home() / 'Library/Application Support/LocalLens'))
+    parser.add_argument('--secret', action='store_true')
     args = parser.parse_args()
     os.umask(0o077)
-    engine = Engine(args.data)
+    # The app can stop the worker and decoder/copy children together on lock.
+    if os.getpgrp() != os.getpid():
+        os.setsid()
+    vault = Vault(args.data)
+    engine = None if args.secret else Engine(args.data)
+    unlock_lock = threading.Lock()
     output_lock = threading.Lock()
     pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix='rpc')
 
     def dispatch(request):
+        nonlocal engine
         response = {'id': request.get('id')}
         try:
             method, params = request['method'], request.get('params', {})
-            if method == 'status': result = engine.status()
+            if method == 'vault_info': result = {'exists': vault.exists, 'unlocked': args.secret and engine is not None}
+            elif method == 'vault_unlock':
+                if not args.secret:
+                    raise ValueError('シークレット用の処理エンジンで解除してください')
+                with unlock_lock:
+                    if engine is not None:
+                        raise ValueError('解除済みです')
+                    password = params['password']
+                    key = vault.create(password) if params.get('create') else vault.unlock(password)
+                    engine = Engine(vault.directory, secret_key=key)
+                    password = None; key = None
+                    result = {'ok': True}
+            elif engine is None:
+                raise ValueError('シークレット領域がロックされています')
+            elif method == 'vault_change_password':
+                if not args.secret:
+                    raise ValueError('シークレットモードで変更してください')
+                vault.change_password(params['password']); result = {'ok': True}
+            elif method == 'thumbnail': result = engine.thumbnail_data(params['key'])
+            elif method == 'status': result = engine.status()
             elif method == 'add_root': result = engine.add_root(params['path'])
             elif method == 'remove_root': result = engine.remove_root(params['id'])
             elif method == 'rescan': result = engine.enqueue(params['id'])
@@ -61,10 +88,11 @@ def main():
             except (ValueError, TypeError):
                 continue
     finally:
-        engine.stop.set()
-        engine.wake.set()
+        if engine is not None:
+            engine.stop.set(); engine.wake.set()
         pool.shutdown(wait=True, cancel_futures=True)
-        engine.close()
+        if engine is not None:
+            engine.close()
 
 
 if __name__ == '__main__':

@@ -19,7 +19,7 @@ struct InspectorView: View {
                         PDFPreview(url: item.url, page: item.page).frame(height: 260).id(item.path)
                     } else if item.kind == "text" && item.available {
                         TextFilePreview(url: item.url).frame(maxHeight: 230)
-                    } else if item.available {
+                    } else if item.available && !store.isSecret {
                         QuickLookPreview(url: item.url).frame(height: 230).id(item.path)
                     } else {
                         ThumbnailView(path: item.thumbnail, icon: item.icon).frame(height: 160).frame(maxWidth: .infinity)
@@ -308,7 +308,20 @@ struct SettingsView: View {
                         Button("モデルを読み込む") { Task { await store.action("load_model") } }.disabled(store.modelChanging)
                         Text("切替後は登録フォルダを自動再処理します。元ファイルと以前のEmbeddingは保持し、異なる精度のベクトルを混ぜません。未導入のモデルはSetup.commandで取得してください。").font(.caption).foregroundStyle(.secondary)
                         if !store.activeJobs.isEmpty { Text("処理の完了またはキャンセル後にモデルを切り替えられます。").font(.caption).foregroundStyle(.secondary) }
+                        if store.isSecret { Text("モデル切替後はシークレットを再度解除してください。").font(.caption).foregroundStyle(.secondary) }
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(14)
+                }
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Label("シークレット", systemImage: "lock.shield").font(.headline)
+                        Text("秘密側の索引・本文・Embedding・サムネイルを暗号化します。元ファイルの保管場所と、どちらへ登録するかはご自身で管理してください。")
+                        Text("画面ロック・スリープ時、またはアプリ内で5分間操作がないと自動ロックします。ロック中は秘密側のインデックス処理を停止します。")
+                        if store.isSecret {
+                            Button("パスワードを変更…") { store.vaultError = nil; store.showPasswordChange = true }
+                        } else {
+                            Button("シークレットを開く") { Task { await store.enterSecret() } }
+                        }
+                    }.font(.callout).frame(maxWidth: .infinity, alignment: .leading).padding(14)
                 }
                 GroupBox {
                     VStack(alignment: .leading, spacing: 12) {
@@ -324,10 +337,9 @@ struct SettingsView: View {
                         Text("保存先と復旧").font(.headline)
                         Text(store.status?.indexPath ?? store.backend.dataDirectory.path).font(.callout).textSelection(.enabled)
                         HStack {
-                            Button("保存先を開く") { NSWorkspace.shared.open(store.backend.dataDirectory) }
+                            Button("保存先を開く") { NSWorkspace.shared.open(URL(fileURLWithPath: store.status?.indexPath ?? store.backend.dataDirectory.path)) }
                             Button("処理エンジンを再起動") {
-                                do { try store.backend.restart(); store.error = nil; Task { await store.refresh(); await store.search() } }
-                                catch { store.error = error.localizedDescription }
+                                Task { await store.restartEngine() }
                             }
                         }
                         Text("元ファイルと索引は別管理です。移動はプレビューと衝突確認後に実行します。SSD間の移動では元ディスクに復旧コピーを保持します。コピーのUndoは未対応です。").font(.caption).foregroundStyle(.secondary)

@@ -1,5 +1,7 @@
 """Durable local index, reconciliation and retrieval; never modifies source files."""
 import hashlib
+import base64
+import io
 import heapq
 import json
 import os
@@ -60,12 +62,14 @@ class Interrupted(Exception):
 
 
 class Engine:
-    def __init__(self, directory, backend=None, start=True, poll_seconds=90):
-        self.db = Database(directory)
+    def __init__(self, directory, backend=None, start=True, poll_seconds=90, secret_key=None):
+        self.secret = secret_key is not None
+        self.db = Database(directory, secret_key=secret_key)
         selected = self.db.one("SELECT value FROM settings WHERE key='model_variant'")
-        self.backend = backend or GemmaMLX(selected['value'] if selected else '4bit')
+        self.backend = backend or GemmaMLX(selected['value'] if selected else ('bf16' if self.secret else '4bit'))
         self.thumbnails = self.db.directory / "thumbnails"
-        self.thumbnails.mkdir(exist_ok=True)
+        if not self.secret:
+            self.thumbnails.mkdir(exist_ok=True)
         self.stop = threading.Event()
         self.wake = threading.Event()
         self.control_lock = threading.RLock()
@@ -486,21 +490,38 @@ class Engine:
         return vector
 
     def _thumbnail(self, image, content_hash):
-        path = self.thumbnails / (content_hash + ".jpg")
-        thumb = ImageOps.exif_transpose(image).convert('RGB')
+        thumb = ImageOps.exif_transpose(image).convert('RGBA' if 'A' in image.getbands() else 'RGB')
         thumb.thumbnail((480, 360))
+        encoded = io.BytesIO()
+        thumb.save(encoded, format='WEBP', quality=80, method=4)
+        if self.secret:
+            self.db.execute('INSERT OR REPLACE INTO thumbnails(key,data) VALUES(?,?)', (content_hash, encoded.getvalue()))
+            return 'vault:' + content_hash
+        path = self.thumbnails / (content_hash + ".webp")
         temp = path.with_suffix('.tmp')
-        thumb.save(temp, format='JPEG', quality=85)
+        temp.write_bytes(encoded.getvalue())
         temp.replace(path)
         return str(path)
+
+    def thumbnail_data(self, key):
+        if not self.secret or not key.startswith('vault:'):
+            raise ValueError('サムネイルを読み込めません')
+        row = self.db.one('SELECT data FROM thumbnails WHERE key=?', (key[6:],))
+        if row is None:
+            raise ValueError('サムネイルがありません')
+        # PNG transport uses the native decoder; stored thumbnail remains WebP.
+        with Image.open(io.BytesIO(row['data'])) as image:
+            output = io.BytesIO(); image.save(output, format='PNG')
+        return {'data': base64.b64encode(output.getvalue()).decode('ascii')}
 
     def _extract(self, path, kind, content_hash, root, job_id):
         segments, thumbnail, duration = [], None, None
         if kind == "image":
             with Image.open(path) as source:
-                image = ImageOps.exif_transpose(source).convert('RGB')
-                image.thumbnail((2048, 2048))
+                image = ImageOps.exif_transpose(source)
                 thumbnail = self._thumbnail(image, content_hash)
+                image = image.convert('RGB')
+                image.thumbnail((2048, 2048))
                 segments.append({"vector": self.backend.image(image)})
         elif kind in {"text", "pdf"}:
             if kind == "text":

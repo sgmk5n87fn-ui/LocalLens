@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        for window in NSApp.windows { window.isRestorable = false; window.disableSnapshotRestoration() }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
@@ -16,8 +17,11 @@ struct LocalLensApp: App {
     @StateObject private var store = AppStore()
     var body: some Scene {
         WindowGroup {
-            ContentView().environmentObject(store)
+            ContentView().id(store.sessionID).environmentObject(store)
                 .frame(minWidth: 1000, minHeight: 680)
+                .onAppear {
+                    for window in NSApp.windows { window.isRestorable = false; window.disableSnapshotRestoration() }
+                }
                 .onDisappear { store.backend.shutdown() }
         }
         .defaultSize(width: 1380, height: 880)
@@ -52,15 +56,38 @@ struct ContentView: View {
                         Button { store.error = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain)
                     }.padding(12).background(.orange.opacity(0.12))
                 }
-                switch store.page {
-                case .library: LibraryView(showCollection: $showCollection)
-                case .folders: FoldersView()
-                case .activity: ActivityView()
-                case .settings: SettingsView()
+                if store.isSecret && !store.vaultUnlocked {
+                    VaultGateView()
+                } else {
+                    switch store.page {
+                    case .library: LibraryView(showCollection: $showCollection)
+                    case .folders: FoldersView()
+                    case .activity: ActivityView()
+                    case .settings: SettingsView()
+                    }
                 }
             }
         }
         .tint(Color(red: 0.25, green: 0.43, blue: 0.81))
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                HStack(spacing: 12) {
+                    if store.isSecret {
+                        Text("シークレット").font(.caption.bold()).foregroundStyle(.purple)
+                        Button("通常に戻る") { Task { await store.leaveSecret() } }
+                            .disabled(store.sessionChanging)
+                            .accessibilityLabel("通常モードに戻る")
+                        Button { Task { await store.lockVault() } } label: {
+                            Label(store.vaultUnlocked ? "ロック" : "ロック中", systemImage: store.vaultUnlocked ? "lock.open" : "lock.fill")
+                        }.disabled(!store.vaultUnlocked).keyboardShortcut("l", modifiers: [.command, .shift])
+                            .accessibilityLabel(store.vaultUnlocked ? "シークレットをロック" : "シークレットはロック中")
+                    } else {
+                        Button { Task { await store.enterSecret() } } label: { Label("シークレット", systemImage: "lock") }
+                            .disabled(store.sessionChanging || store.modelChanging || store.operating || store.preparingOperation)
+                    }
+                }
+            }
+        }
         .sheet(isPresented: $showCollection) {
             VStack(alignment: .leading, spacing: 18) {
                 Label("仮想コレクションに保存", systemImage: "square.stack").font(.title2.bold())
@@ -83,6 +110,7 @@ struct ContentView: View {
         .sheet(item: $store.operationPreview) { preview in
             OperationPreviewView(preview: preview).environmentObject(store)
         }
+        .sheet(isPresented: $store.showPasswordChange) { VaultPasswordChangeView() }
     }
 }
 
@@ -138,6 +166,7 @@ struct SidebarView: View {
                     }
                 }.padding(.horizontal, 10)
             }
+            .disabled(!store.canRead || store.sessionChanging)
             Divider().padding(.horizontal, 14)
             VStack(alignment: .leading, spacing: 9) {
                 HStack { Circle().fill(.green).frame(width: 6, height: 6); Text("ローカル処理").font(.caption); Spacer(); Text("\(store.readyCount)件").font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
@@ -349,6 +378,7 @@ struct FileCard: View {
 }
 
 struct ThumbnailView: View {
+    @EnvironmentObject var store: AppStore
     let path: String?
     let icon: String
     @State private var image: NSImage?
@@ -356,10 +386,14 @@ struct ThumbnailView: View {
         Group {
             if let image { Image(nsImage: image).resizable().scaledToFit() }
             else { Image(systemName: icon).font(.system(size: 36)).foregroundStyle(.tertiary).frame(maxWidth: .infinity, maxHeight: .infinity) }
-        }.task(id: path) {
+        }.task(id: "\(store.sessionID):\(path ?? "")") {
+            image = nil
             guard let path else { image = nil; return }
-            let data = await Task.detached(priority: .utility) { try? Data(contentsOf: URL(fileURLWithPath: path)) }.value
-            if !Task.isCancelled, let data { image = NSImage(data: data) }
+            let session = store.sessionID
+            let data: Data?
+            if path.hasPrefix("vault:") { data = await store.thumbnailData(path) }
+            else { data = await Task.detached(priority: .utility) { try? Data(contentsOf: URL(fileURLWithPath: path)) }.value }
+            if !Task.isCancelled, session == store.sessionID, store.canRead, let data { image = NSImage(data: data) }
         }
     }
 }

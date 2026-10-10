@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import SwiftUI
+import Darwin
 
 @MainActor
 final class Backend {
@@ -10,10 +11,14 @@ final class Backend {
     private var timeoutTasks: [String: Task<Void, Never>] = [:]
     private var generation = UUID()
     let dataDirectory: URL
+    private(set) var secret = false
     var onFailure: ((String) -> Void)?
 
     init() {
-        let override = ProcessInfo.processInfo.environment["LOCALLENS_DATA"]
+        let configURL = Bundle.main.resourceURL?.appendingPathComponent("runtime.json")
+        let config = configURL.flatMap { try? Data(contentsOf: $0) }
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: String] }
+        let override = ProcessInfo.processInfo.environment["LOCALLENS_DATA"] ?? config?["data"]
         dataDirectory = override.map { URL(fileURLWithPath: $0) }
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/LocalLens")
     }
@@ -31,7 +36,7 @@ final class Backend {
         let task = Process()
         let stdin = Pipe(), stdout = Pipe()
         task.executableURL = URL(fileURLWithPath: python)
-        task.arguments = ["-u", resources.appendingPathComponent("backend/service.py").path, "--data", dataDirectory.path]
+        task.arguments = ["-u", resources.appendingPathComponent("backend/service.py").path, "--data", dataDirectory.path] + (secret ? ["--secret"] : [])
         var env = ProcessInfo.processInfo.environment
         env["HF_HUB_OFFLINE"] = "1"
         env["TRANSFORMERS_OFFLINE"] = "1"
@@ -40,11 +45,15 @@ final class Backend {
         task.environment = env
         task.standardInput = stdin
         task.standardOutput = stdout
-        let logURL = dataDirectory.appendingPathComponent("worker.log")
-        if !FileManager.default.fileExists(atPath: logURL.path) { FileManager.default.createFile(atPath: logURL.path, contents: nil) }
-        let log = try FileHandle(forWritingTo: logURL)
-        try log.seekToEnd()
-        task.standardError = log
+        if secret {
+            task.standardError = FileHandle.nullDevice
+        } else {
+            let logURL = dataDirectory.appendingPathComponent("worker.log")
+            if !FileManager.default.fileExists(atPath: logURL.path) { FileManager.default.createFile(atPath: logURL.path, contents: nil) }
+            let log = try FileHandle(forWritingTo: logURL)
+            try log.seekToEnd()
+            task.standardError = log
+        }
         let token = UUID()
         generation = token
         task.terminationHandler = { [weak self] task in
@@ -118,6 +127,12 @@ final class Backend {
         onFailure?(message)
     }
 
+    private func terminate(_ task: Process) {
+        if task.isRunning {
+            if kill(-task.processIdentifier, SIGTERM) != 0 { task.terminate() }
+        }
+    }
+
     func shutdown() {
         generation = UUID()
         try? input?.close()
@@ -125,19 +140,30 @@ final class Backend {
         process = nil
         input = nil
         failAll("処理エンジンを終了しました")
+        if secret, let task { terminate(task); return }
         // EOF gives the worker time to commit its current file; interrupted jobs recover on next launch.
         DispatchQueue.global().asyncAfter(deadline: .now() + 8) {
             if task?.isRunning == true { task?.terminate() }
         }
     }
 
-    func restart() throws {
+    func restart(secret nextSecret: Bool? = nil) async throws {
         // Restart must stop the old writer before a new worker starts.
         generation = UUID()
-        if process?.isRunning == true { process?.terminate() }
-        process?.waitUntilExit()
+        let old = process
+        if let old {
+            terminate(old)
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global().async {
+                    old.waitUntilExit()
+                    continuation.resume()
+                }
+            }
+        }
         process = nil
+        input = nil
         failAll("処理エンジンを再起動しました")
+        if let nextSecret { secret = nextSecret }
         try start()
     }
 }
@@ -169,6 +195,13 @@ final class AppStore: ObservableObject {
     @Published var preparingOperation = false
     @Published var operating = false
     @Published var modelChanging = false
+    @Published var isSecret = false
+    @Published var vaultUnlocked = false
+    @Published var vaultExists = false
+    @Published var sessionChanging = false
+    @Published var sessionID = UUID()
+    @Published var vaultError: String?
+    @Published var showPasswordChange = false
     let backend = Backend()
     let decoder: JSONDecoder = { let x = JSONDecoder(); x.keyDecodingStrategy = .convertFromSnakeCase; return x }()
     private var timer: Timer?
@@ -177,6 +210,10 @@ final class AppStore: ObservableObject {
     private var lastIndexCount = -1
     private var lastRevision = -1
     private var lastSearchRefresh = Date.distantPast
+    private var lastInteraction = Date()
+    private var lockAfterTransition = false
+    private var eventMonitor: Any?
+    var canRead: Bool { !isSecret || vaultUnlocked }
 
     var focused: FileItem? { items.first { selection.contains($0.id) } }
     var activeJobs: [IndexJob] { status?.jobs.filter(\.active) ?? [] }
@@ -188,7 +225,24 @@ final class AppStore: ObservableObject {
         catch { self.error = error.localizedDescription }
         Task { await refresh(); await search() }
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.refresh() }
+            Task { @MainActor in
+                guard let self else { return }
+                if self.isSecret && self.vaultUnlocked && Date().timeIntervalSince(self.lastInteraction) >= 300 {
+                    await self.lockVault()
+                } else { await self.refresh() }
+            }
+        }
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .mouseMoved, .leftMouseDown, .rightMouseDown, .scrollWheel]) { [weak self] event in
+            self?.lastInteraction = Date(); return event
+        }
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in await self?.lockVault() }
+            }
+        }
+        DistributedNotificationCenter.default().addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in await self?.lockVault() }
         }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.backend.shutdown() }
@@ -196,11 +250,13 @@ final class AppStore: ObservableObject {
     }
 
     func refresh() async {
-        guard !refreshing else { return }
+        guard canRead, !refreshing else { return }
+        let session = sessionID
         refreshing = true
         defer { refreshing = false }
         do {
             let bytes = try await backend.request("status")
+            guard session == sessionID, canRead else { return }
             status = try decoder.decode(IndexStatus.self, from: bytes)
             if (lastIndexCount != readyCount || lastRevision != status?.indexRevision) && !searching && Date().timeIntervalSince(lastSearchRefresh) > 6 {
                 lastIndexCount = readyCount
@@ -208,10 +264,11 @@ final class AppStore: ObservableObject {
                 lastSearchRefresh = Date()
                 await search()
             }
-        } catch { if !modelChanging { self.error = error.localizedDescription } }
+        } catch { if session == sessionID && !modelChanging && !sessionChanging { self.error = error.localizedDescription } }
     }
 
     func search() async {
+        guard canRead else { return }
         let token = UUID()
         searchGeneration = token
         searching = true
@@ -246,35 +303,134 @@ final class AppStore: ObservableObject {
     }
 
     func action(_ method: String, _ params: [String: Any] = [:]) async {
-        do { _ = try await backend.request(method, params); await refresh() }
-        catch { self.error = error.localizedDescription }
+        guard canRead, !sessionChanging else { return }
+        let session = sessionID
+        do {
+            _ = try await backend.request(method, params)
+            if session == sessionID { await refresh() }
+        } catch { if session == sessionID { self.error = error.localizedDescription } }
     }
 
     func changeModel(_ variant: String) async {
-        guard !modelChanging, variant != status?.modelVariant else { return }
+        guard canRead, !sessionChanging, !modelChanging, variant != status?.modelVariant else { return }
+        let session = sessionID
         modelChanging = true
         defer { modelChanging = false }
         do {
             _ = try await backend.request("set_model", ["variant": variant])
+            guard session == sessionID else { return }
             searchGeneration = UUID(); searching = false
-            try backend.restart()
+            if isSecret { await lockVault(); return }
+            try await backend.restart()
             error = nil
             await refresh()
             await search()
-        } catch { self.error = error.localizedDescription }
+        } catch { if session == sessionID { self.error = error.localizedDescription } }
+    }
+
+    private func clearSession() {
+        sessionID = UUID(); searchGeneration = UUID()
+        status = nil; items = []; selection = []
+        query = ""; mode = "hybrid"; kind = ""; rootFilter = ""; pathFilter = ""; extensionFilter = ""
+        collectionFilter = nil; imageQuery = nil; similarFile = nil; dateFilterEnabled = false
+        error = nil; vaultError = nil; searching = false; hasSemantic = false; searchSeconds = 0
+        operationPreview = nil; preparingOperation = false; showPasswordChange = false
+        page = .library; lastIndexCount = -1; lastRevision = -1
+    }
+
+    func enterSecret() async {
+        guard !sessionChanging, !modelChanging, !operating, !preparingOperation else { return }
+        sessionChanging = true; isSecret = true; vaultUnlocked = false; lockAfterTransition = false
+        clearSession()
+        do {
+            try await backend.restart(secret: true)
+            let info = try decoder.decode(VaultInfo.self, from: await backend.request("vault_info"))
+            vaultExists = info.exists; error = nil
+        } catch { vaultError = error.localizedDescription }
+        sessionChanging = false
+        if lockAfterTransition { await lockVault() }
+    }
+
+    func unlockVault(password: String, create: Bool) async -> Bool {
+        guard isSecret, !sessionChanging, !vaultUnlocked else { return false }
+        sessionChanging = true; vaultError = nil; lockAfterTransition = false
+        var succeeded = false
+        do {
+            _ = try await backend.request("vault_unlock", ["password": password, "create": create])
+            vaultExists = true
+            if !lockAfterTransition {
+                vaultUnlocked = true; lastInteraction = Date(); succeeded = true
+                await refresh(); await search()
+            }
+        } catch { if !lockAfterTransition { vaultError = error.localizedDescription } }
+        sessionChanging = false
+        if lockAfterTransition { await lockVault(); succeeded = false }
+        return succeeded
+    }
+
+    func lockVault() async {
+        guard isSecret else { return }
+        vaultUnlocked = false; clearSession()
+        if sessionChanging { lockAfterTransition = true; return }
+        sessionChanging = true
+        do { try await backend.restart(secret: true); error = nil }
+        catch { vaultError = error.localizedDescription }
+        sessionChanging = false; lockAfterTransition = false
+    }
+
+    func leaveSecret() async {
+        guard !sessionChanging else { return }
+        sessionChanging = true; vaultUnlocked = false; clearSession()
+        do {
+            try await backend.restart(secret: false)
+            isSecret = false; error = nil
+            await refresh(); await search()
+        } catch { vaultError = error.localizedDescription }
+        sessionChanging = false; lockAfterTransition = false
+    }
+
+    func changeVaultPassword(_ password: String) async -> Bool {
+        guard isSecret, vaultUnlocked, !sessionChanging else { return false }
+        let session = sessionID
+        do {
+            _ = try await backend.request("vault_change_password", ["password": password])
+            guard session == sessionID else { return false }
+            await lockVault(); return true
+        } catch { if session == sessionID { vaultError = error.localizedDescription }; return false }
+    }
+
+    func thumbnailData(_ key: String) async -> Data? {
+        guard canRead else { return nil }
+        let session = sessionID
+        do {
+            let response = try decoder.decode(ThumbnailResponse.self, from: await backend.request("thumbnail", ["key": key]))
+            guard session == sessionID, canRead else { return nil }
+            return Data(base64Encoded: response.data)
+        } catch { return nil }
+    }
+
+    func restartEngine() async {
+        if isSecret { await lockVault(); return }
+        guard !sessionChanging, !modelChanging else { return }
+        sessionChanging = true
+        defer { sessionChanging = false }
+        do { try await backend.restart(); error = nil; await refresh(); await search() }
+        catch { self.error = error.localizedDescription }
     }
 
     func addFolder() {
+        guard canRead, !sessionChanging else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true; panel.canChooseFiles = false
         panel.allowsMultipleSelection = true
         panel.prompt = "フォルダを登録"
-        panel.message = "このフォルダの配下をローカルでインデックス化します。"
+        panel.message = isSecret ? "シークレット専用の索引へ登録します。通常側への登録は自動解除されません。登録先はご自身で選択してください。" : "通常モードの索引へ登録します。このフォルダの配下をローカルでインデックス化します。"
         guard panel.runModal() == .OK else { return }
         Task { for url in panel.urls { await action("add_root", ["path": url.path]) } }
     }
 
     func chooseImageQuery() {
+        guard canRead, !sessionChanging else { return }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.png, .jpeg, .webP, .tiff]
         panel.prompt = "類似画像を探す"
@@ -284,16 +440,19 @@ final class AppStore: ObservableObject {
     }
 
     func findSimilar(_ item: FileItem) {
+        guard canRead, !sessionChanging else { return }
         similarFile = item; imageQuery = nil; query = ""; mode = "semantic"; page = .library
         Task { await search() }
     }
 
     func reveal(_ item: FileItem) {
+        guard canRead else { return }
         guard item.available && FileManager.default.fileExists(atPath: item.path) else { error = "元ファイルにアクセスできません。ディスクの接続を確認してください。"; return }
         NSWorkspace.shared.activateFileViewerSelecting([item.url])
     }
 
     func open(_ item: FileItem) {
+        guard canRead else { return }
         guard item.available && FileManager.default.fileExists(atPath: item.path) else { error = "元ファイルにアクセスできません。"; return }
         NSWorkspace.shared.open(item.url)
     }
@@ -307,13 +466,15 @@ final class AppStore: ObservableObject {
     }
 
     func browse(root: String = "", collection: String? = nil) {
+        guard canRead, !sessionChanging else { return }
         rootFilter = root; collectionFilter = collection; page = .library
         imageQuery = nil; similarFile = nil
         Task { await search() }
     }
 
     func prepareOperation(_ kind: String) {
-        guard !selection.isEmpty else { return }
+        guard canRead, !sessionChanging, !selection.isEmpty else { return }
+        let session = sessionID
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true; panel.canChooseFiles = false
         panel.canCreateDirectories = true
@@ -326,17 +487,19 @@ final class AppStore: ObservableObject {
             defer { preparingOperation = false }
             do {
                 let bytes = try await backend.request("preview_operation", ["kind": kind, "destination": destination.path, "file_ids": ids])
+                guard session == sessionID else { return }
                 operationPreview = try decoder.decode(OperationPreview.self, from: bytes)
-            } catch { self.error = error.localizedDescription }
+            } catch { if session == sessionID { self.error = error.localizedDescription } }
         }
     }
 
     func executeOperation(_ preview: OperationPreview) async {
+        let session = sessionID
         operating = true
         operationPreview = nil
         page = .activity
         defer { operating = false }
         await action("execute_operation", ["id": preview.id])
-        await search()
+        if session == sessionID { await search() }
     }
 }
